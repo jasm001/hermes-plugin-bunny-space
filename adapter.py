@@ -105,8 +105,8 @@ def _is_stream_wake(message) -> bool:
 
 
 def _stream_token_exp(token) -> Optional[int]:
-    """`exp` (epoch en segundos) del ticket `base64url("botId|exp").base64url(hmac)`;
-    None si viene malformado. Solo decodifica: la firma la verifica el worker."""
+    """`exp` (epoch seconds) of the ticket `base64url("botId|exp").base64url(hmac)`;
+    None when malformed. Decode only: the worker verifies the signature."""
     if not isinstance(token, str):
         return None
     body = token.split(".", 1)[0]
@@ -123,14 +123,14 @@ def _stream_token_exp(token) -> Optional[int]:
 
 
 def _stream_ticket_expiring(token, now: float) -> bool:
-    """¿Al ticket le quedan menos de STREAM_TICKET_REFRESH_LEAD_SECONDS? Un ticket
-    malformado no se considera vencido aquí (lo trata el 401)."""
+    """Is the ticket inside STREAM_TICKET_REFRESH_LEAD_SECONDS of expiring? A malformed
+    ticket is not treated as expired here; the 401 path handles it."""
     exp = _stream_token_exp(token)
     return exp is not None and exp - now < STREAM_TICKET_REFRESH_LEAD_SECONDS
 
 
 def _ws_http_status(error) -> Optional[int]:
-    """Código HTTP del rechazo del handshake (`websockets.InvalidStatus`), si lo hay."""
+    """HTTP status of the handshake rejection (`websockets.InvalidStatus`), when present."""
     response = getattr(error, "response", None)
     code = getattr(response, "status_code", None)
     if code is None:
@@ -342,9 +342,9 @@ MEDIA_MAX_BYTES = 25 * 1024 * 1024
 STREAM_KEEPALIVE_SECONDS = 25.0
 STREAM_KEEPALIVE_PING = "ping"
 STREAM_KEEPALIVE_ACK = "pong"
-# Renovacion del ticket del stream (carril fix/stream-ticket-renewal): el ticket vence
-# a la hora. Se renueva si le quedan menos de LEAD segundos; los refrescos que dispara
-# el stream se separan con una escalera de cooldown que solo se resetea al conectar.
+# Stream ticket renewal: the ticket expires after an hour. It is renewed when fewer than
+# LEAD seconds remain; stream-triggered refreshes are spaced by a cooldown ladder that is
+# reset only when the handshake succeeds.
 STREAM_TICKET_REFRESH_LEAD_SECONDS = 30.0
 STREAM_SESSION_FRESH_SECONDS = 30.0
 STREAM_REFRESH_COOLDOWN_SECONDS = (300.0, 900.0, 3600.0)
@@ -725,7 +725,7 @@ class BunnySpaceAdapter(BasePlatformAdapter):
             )
             logger.warning("BUNNY_SPACE: %s", self.session_reason)
             return
-        # Marca para que el stream no repita la lectura justo después (carril stream-ticket).
+        # Stamp so the stream does not repeat the read right afterwards.
         self._last_session_loaded_at = time.time()
         bot = data.get("bot")
         if isinstance(bot, dict):
@@ -909,7 +909,7 @@ class BunnySpaceAdapter(BasePlatformAdapter):
                 pass
 
     def _session_lock_get(self) -> asyncio.Lock:
-        """Lock perezoso que serializa las lecturas de `/session` (poll y stream)."""
+        """Lazily created lock that serializes `/session` reads (poll and stream)."""
         lock = getattr(self, "_session_lock", None)
         if lock is None:
             lock = asyncio.Lock()
@@ -917,13 +917,13 @@ class BunnySpaceAdapter(BasePlatformAdapter):
         return lock
 
     async def _renew_stream_ticket(self, token: str, *, after_401: bool) -> None:
-        """Renueva el ticket del stream leyendo la sesion, con las guardas del carril
-        fix/stream-ticket-renewal: tras un 401 no se vuelve a pedir con el ticket que
-        la propia sesion acaba de entregar (salvo que ya haya vencido); el resto lo
-        acota la escalera de cooldown 5 -> 15 -> 60 min, que solo se resetea al
-        conectar. Un token que sigue igual tras una lectura fallida se reintenta
-        cuando vence el cooldown (no hay guarda por token: dejaria el stream sordo
-        si el DNS vuelve tarde). Un fallo de la lectura no propaga."""
+        """Renew the stream ticket by reading the session, under the lane's guards:
+        after a 401 the token the session just handed back is not requested again
+        unless it has already expired; everything else is bounded by the 5 -> 15 -> 60
+        min cooldown ladder, reset only on a successful connect. A token that comes
+        back unchanged from a failed read is retried once the cooldown lapses (there is
+        no per-token guard: that would leave the stream deaf if DNS returns late).
+        A failed read does not propagate."""
         now = time.time()
         if (
             after_401
@@ -936,7 +936,7 @@ class BunnySpaceAdapter(BasePlatformAdapter):
         async with self._session_lock_get():
             now = time.time()
             if now - getattr(self, "_last_session_loaded_at", 0.0) < STREAM_SESSION_FRESH_SECONDS:
-                # Lectura reciente (poll): no se duplica `GET /session`.
+                # Recent read (poll): do not duplicate `GET /session`.
                 self._stream_ticket_fresh = getattr(self, "stream_token", "")
                 return
             level = getattr(self, "_stream_refresh_level", 0)
@@ -950,9 +950,9 @@ class BunnySpaceAdapter(BasePlatformAdapter):
             self._stream_ticket_fresh = getattr(self, "stream_token", "")
 
     async def _stream_loop(self) -> None:
-        """Canal de avisos del relé (carril `bot-stream`): un WebSocket al worker
-        de stream; cada mensaje despierta el ciclo de poll al instante. Si el
-        stream no está disponible, el latido normal hace el trabajo igual."""
+        """Relay wake channel (`bot-stream` lane): one WebSocket to the stream worker;
+        every message wakes the poll cycle immediately. When the stream is not
+        available, the regular heartbeat does the same job."""
         try:
             import websockets
         except Exception:
@@ -960,8 +960,8 @@ class BunnySpaceAdapter(BasePlatformAdapter):
             return
         retry_seconds = 5.0
         while self.is_connected:
-            # Ticket vencido ANTES de conectar: se lee `exp` en local. Tras un error HTTP
-            # distinto de 401 (relay caido, limitado) no se lee la sesion desde aqui.
+            # Ticket already expired BEFORE connecting: read `exp` locally. After an HTTP
+            # error other than 401 (relay down, rate limited) the session is not read here.
             if getattr(self, "_stream_last_http_status", None) in (None, 401) and _stream_ticket_expiring(
                 getattr(self, "stream_token", ""), time.time()
             ):
@@ -979,7 +979,7 @@ class BunnySpaceAdapter(BasePlatformAdapter):
                 async with websockets.connect(full, open_timeout=10, ping_interval=None) as ws:
                     logger.info("BUNNY_SPACE: stream connected; wake events trigger an immediate poll")
                     retry_seconds = 5.0
-                    # Solo el handshake exitoso resetea la escalera de renovaciones.
+                    # Only a successful handshake resets the renewal ladder.
                     self._stream_refresh_level = 0
                     self._stream_refresh_cooldown_until = 0.0
                     self._stream_last_http_status = None
@@ -1006,7 +1006,7 @@ class BunnySpaceAdapter(BasePlatformAdapter):
                     int(retry_seconds),
                 )
                 if status == 401:
-                    # Ticket rechazado: se renueva una vez (ver _renew_stream_ticket).
+                    # Ticket rejected: renew once (see _renew_stream_ticket).
                     await self._renew_stream_ticket(token, after_401=True)
             if not self.is_connected:
                 return

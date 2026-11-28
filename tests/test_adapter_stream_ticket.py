@@ -1,13 +1,13 @@
-# Renovacion del ticket del stream (carril fix/stream-ticket-renewal).
+# Stream ticket renewal (`fix/stream-ticket-renewal` lane).
 #
-# Por que: el ticket HMAC del stream vence a la hora. El socket abierto no caduca,
-# pero al RECONECTAR el worker responde HTTP 401 en el handshake. Antes el conector
-# reintentaba con el mismo ticket para siempre. Ahora renueva leyendo `exp` en local
-# (cero lecturas de sesion en el caso normal) y nunca martillea `GET /session`:
-#   - un 401 con token vencido o recien emitido renueva UNA vez por token;
-#   - un 5xx/429/520/1101 no lee sesion desde el stream;
-#   - una escalera de cooldown (5 -> 15 -> 60 min) acota los intentos;
-#   - el cooldown se resetea solo cuando el handshake conecta.
+# Why: the stream's HMAC ticket expires after an hour. An open socket does not expire,
+# but on RECONNECT the worker answers HTTP 401 at the handshake. The connector used to
+# retry with the same ticket forever. It now renews by reading `exp` locally (zero
+# session reads in the normal case) and never hammers `GET /session`:
+#   - a 401 with an expired or freshly issued token renews ONCE per cooldown window;
+#   - a 5xx/429/520/1101 does not read the session from the stream;
+#   - a cooldown ladder (5 -> 15 -> 60 min) bounds the attempts;
+#   - the cooldown resets only when the handshake connects.
 import asyncio
 import base64
 import sys
@@ -32,7 +32,7 @@ _REAL_SLEEP = asyncio.sleep
 
 
 def make_token(exp: int, bot: str = "bot-1") -> str:
-    """Ticket con la forma de bot-stream-token.ts: base64url("botId|exp").base64url(hmac)."""
+    """Ticket shaped like bot-stream-token.ts: base64url("botId|exp").base64url(hmac)."""
     body = base64.urlsafe_b64encode(f"{bot}|{exp}".encode("utf-8")).decode("ascii").rstrip("=")
     return f"{body}.{'s' * 43}"
 
@@ -40,26 +40,26 @@ def make_token(exp: int, bot: str = "bot-1") -> str:
 def _token_exp(token):
     fn = getattr(adapter_module, "_stream_token_exp", None)
     if fn is None:
-        raise AssertionError("falta _stream_token_exp en adapter.py")
+        raise AssertionError("_stream_token_exp is missing from adapter.py")
     return fn(token)
 
 
 class StreamTokenExpTests(unittest.TestCase):
-    def test_lee_el_exp_del_ticket(self):
+    def test_reads_the_ticket_exp(self):
         self.assertEqual(_token_exp(make_token(1_700_003_600)), 1_700_003_600)
 
-    def test_tolera_cualquier_longitud_de_padding(self):
-        # botId de longitud distinta cambia el padding de base64.
+    def test_tolerates_any_padding_length(self):
+        # A different botId length changes the base64 padding.
         for bot in ("a", "ab", "abc", "abcd", "bot-largo-de-prueba"):
             with self.subTest(bot=bot):
                 self.assertEqual(_token_exp(make_token(1_700_000_123, bot)), 1_700_000_123)
 
-    def test_malformado_devuelve_none(self):
+    def test_malformed_returns_none(self):
         self.assertIsNone(_token_exp(""))
         self.assertIsNone(_token_exp("sin-punto"))
         self.assertIsNone(_token_exp(None))
         self.assertIsNone(_token_exp("%%%.firma"))
-        # payload sin separador "|" ni exp numerico
+        # payload with no "|" separator and a non numeric exp
         body = base64.urlsafe_b64encode(b"solo-bot").decode("ascii").rstrip("=")
         self.assertIsNone(_token_exp(f"{body}.firma"))
         body = base64.urlsafe_b64encode(b"bot|no-es-numero").decode("ascii").rstrip("=")
@@ -67,7 +67,7 @@ class StreamTokenExpTests(unittest.TestCase):
 
 
 class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
-    """Bucle `_stream_loop` con reloj falso, sleep falso y websockets.connect falso."""
+    """`_stream_loop` with a fake clock, fake sleep and fake websockets.connect."""
 
     def setUp(self):
         self.clock = 1_700_000_000.0
@@ -134,9 +134,9 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
     def valid(self):
         return make_token(int(self.clock) + 3600)
 
-    # (a) token vencido, connect -> 401, la sesion falla. Vara: como mucho una lectura
-    # por ventana de cooldown (300 s). Con las vueltas de esta prueba (sleep 5..60 s)
-    # el reloj simulado avanza menos de 300 s, asi que hay exactamente una lectura.
+    # (a) expired token, connect -> 401, the session read fails. Bar: at most one read
+    # per cooldown window (300 s). With this test's turns (sleep 5..60 s) the simulated
+    # clock advances less than 300 s, so there is exactly one read.
     async def test_a_relay_caido_con_token_vencido_no_martillea_session(self):
         for mode in ("keep", "raise"):
             with self.subTest(mode=mode):
@@ -149,7 +149,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
                 def failing_load(adapter, k, mode=mode):
                     if mode == "raise":
                         raise ConnectionError("relay 500")
-                    # "keep": la sesion no entrega token nuevo
+                    # "keep": the session hands back no new token
 
                 self.on_load = failing_load
                 self.build(token)
@@ -157,9 +157,9 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.load_calls), 1)
                 self.assertGreaterEqual(len(self.connect_urls), 6)
 
-    # Replica del 31-oct: el DNS sigue caido en la primera lectura de sesion (el token
-    # no cambia), la segunda ya entrega un ticket vigente. El stream DEBE volver a
-    # leer tras la ventana de cooldown: nada de guardas que lo dejen sordo.
+    # 31-oct replica: DNS is still down on the first session read (the token does not
+    # change); the second one delivers a live ticket. The stream MUST read again after
+    # the cooldown window: no per-token guard that leaves it deaf.
     async def test_j_replica_31_oct_segunda_lectura_recupera_el_stream(self):
         old = self.expired()
         issued = {}
@@ -179,9 +179,9 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(old, self.connect_urls[0])
         self.assertIn(issued["new"], self.connect_urls[-1])
 
-    # Replica del 26-oct: la sesion falla 23 h simuladas (una vuelta = 60 s). El techo
-    # de lecturas es 2 + horas (escalera 5 -> 15 -> 60 min) y la escalera se aplica de
-    # verdad: separaciones >= 300, >= 900 y >= 3600 s.
+    # 26-oct replica: the session read fails for 23 simulated hours (one turn = 60 s).
+    # The read ceiling is 2 + hours (5 -> 15 -> 60 min ladder) and the ladder really
+    # applies: gaps >= 300, >= 900 and >= 3600 s.
     async def test_k_techo_23h_con_sesion_caida(self):
         self._reset()
         self.sleep_advance = 60.0
@@ -197,7 +197,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(gaps[1], 900)
         self.assertGreaterEqual(gaps[2], 3600)
 
-    # (b) token vencido, connect -> 401, la sesion entrega uno nuevo: se usa.
+    # (b) expired token, connect -> 401, the session delivers a new one: it is used.
     async def test_b_401_con_token_vencido_usa_el_token_nuevo(self):
         fresh = make_token(int(self.clock) + 3600, "bot-1")
         self.outcomes = [401, "ok"]
@@ -218,7 +218,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.load_calls), 1)
         self.assertIn(fresh, self.connect_urls[-1])
 
-    # (c) 5xx / 429 / 520 / 1101 / otro: cero lecturas de sesion desde el stream.
+    # (c) 5xx / 429 / 520 / 1101 / other: zero session reads from the stream.
     async def test_c_errores_del_relay_no_leen_sesion(self):
         for code in (500, 503, 429, 520, 1101):
             with self.subTest(code=code):
@@ -230,7 +230,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.load_calls, [])
                 self.assertEqual(len(self.connect_urls), 8)
 
-    # (d) token vigente: cero lecturas antes de conectar.
+    # (d) live token: zero reads before connecting.
     async def test_d_token_vigente_no_lee_antes_de_conectar(self):
         self.outcomes = ["ok"]
         self.stop_after = 1
@@ -239,7 +239,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.load_calls, [])
         self.assertEqual(len(self.connect_urls), 1)
 
-    # (e) 401 persistente con token nuevo: una sola lectura y backoff 5->60.
+    # (e) persistent 401 with a new token: a single read and backoff 5->60.
     async def test_e_401_persistente_una_lectura_y_backoff_escala(self):
         self.outcomes = [401]
         self.stop_after = 6
@@ -251,7 +251,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.load_calls), 1)
         self.assertEqual(self.sleeps, [5.0, 10.0, 20.0, 40.0, 60.0])
 
-    # (f) higiene: el log lleva el codigo HTTP real.
+    # (f) hygiene: the log carries the real HTTP status.
     async def test_f_el_log_incluye_el_codigo_http(self):
         self.outcomes = [401, 503, ConnectionError("x")]
         self.stop_after = 3
@@ -263,7 +263,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("stream disconnected (InvalidStatus 503); retrying in 10s", text)
         self.assertIn("stream disconnected (ConnectionError); retrying in 20s", text)
 
-    # Cooldown: 5 -> 15 -> 60 min entre renovaciones desde el stream (tokens distintos).
+    # Cooldown: 5 -> 15 -> 60 min between stream-triggered renewals (distinct tokens).
     async def test_g_escalera_de_cooldown_entre_renovaciones(self):
         self.outcomes = [401]
         self.stop_clock = 4000
@@ -277,7 +277,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.load_calls[1] - self.load_calls[0], 300)
         self.assertGreaterEqual(self.load_calls[2] - self.load_calls[1], 900)
 
-    # Sesion recien leida por el poll: el stream se salta la lectura (margen 30 s).
+    # Session just read by the poll: the stream skips the read (30 s margin).
     async def test_h_sesion_fresca_se_salta_la_lectura(self):
         self.outcomes = [401]
         self.stop_after = 1
@@ -286,7 +286,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         await self.run_loop()
         self.assertEqual(self.load_calls, [])
 
-    # Conectar resetea la escalera y el cooldown.
+    # Connecting resets the ladder and the cooldown.
     async def test_i_conectar_resetea_el_cooldown(self):
         self.outcomes = ["ok"]
         self.stop_after = 1
@@ -308,7 +308,7 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
 
 
 class _FakeConnect:
-    """Imita `websockets.connect(...)` como gestor asincrono."""
+    """Mimics `websockets.connect(...)` as an async context manager."""
 
     def __init__(self, outcome):
         self.outcome = outcome
