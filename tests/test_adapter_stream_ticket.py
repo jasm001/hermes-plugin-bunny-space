@@ -50,7 +50,7 @@ class StreamTokenExpTests(unittest.TestCase):
 
     def test_tolerates_any_padding_length(self):
         # A different botId length changes the base64 padding.
-        for bot in ("a", "ab", "abc", "abcd", "bot-largo-de-prueba"):
+        for bot in ("a", "ab", "abc", "abcd", "bot-with-a-longer-id"):
             with self.subTest(bot=bot):
                 self.assertEqual(_token_exp(make_token(1_700_000_123, bot)), 1_700_000_123)
 
@@ -60,7 +60,7 @@ class StreamTokenExpTests(unittest.TestCase):
         self.assertIsNone(_token_exp(None))
         self.assertIsNone(_token_exp("%%%.firma"))
         # payload with no "|" separator and a non numeric exp
-        body = base64.urlsafe_b64encode(b"solo-bot").decode("ascii").rstrip("=")
+        body = base64.urlsafe_b64encode(b"bot-only").decode("ascii").rstrip("=")
         self.assertIsNone(_token_exp(f"{body}.firma"))
         body = base64.urlsafe_b64encode(b"bot|no-es-numero").decode("ascii").rstrip("=")
         self.assertIsNone(_token_exp(f"{body}.firma"))
