@@ -42,6 +42,7 @@ No external dependencies beyond the stdlib (urllib via asyncio.to_thread).
 """
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -101,6 +102,40 @@ def _is_stream_wake(message) -> bool:
     if isinstance(message, str) and message.strip().lower() == STREAM_KEEPALIVE_ACK:
         return False
     return True
+
+
+def _stream_token_exp(token) -> Optional[int]:
+    """`exp` (epoch seconds) of the ticket `base64url("botId|exp").base64url(hmac)`;
+    None when malformed. Decode only: the worker verifies the signature."""
+    if not isinstance(token, str):
+        return None
+    body = token.split(".", 1)[0]
+    if not body:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    _, sep, exp_text = raw.rpartition("|")
+    if not sep or not exp_text.isdigit():
+        return None
+    return int(exp_text)
+
+
+def _stream_ticket_expiring(token, now: float) -> bool:
+    """Is the ticket inside STREAM_TICKET_REFRESH_LEAD_SECONDS of expiring? A malformed
+    ticket is not treated as expired here; the 401 path handles it."""
+    exp = _stream_token_exp(token)
+    return exp is not None and exp - now < STREAM_TICKET_REFRESH_LEAD_SECONDS
+
+
+def _ws_http_status(error) -> Optional[int]:
+    """HTTP status of the handshake rejection (`websockets.InvalidStatus`), when present."""
+    response = getattr(error, "response", None)
+    code = getattr(response, "status_code", None)
+    if code is None:
+        code = getattr(error, "status_code", None)
+    return code if isinstance(code, int) and not isinstance(code, bool) else None
 
 
 def _stream_ws_url(url: str, token: str) -> str:
@@ -307,6 +342,12 @@ MEDIA_MAX_BYTES = 25 * 1024 * 1024
 STREAM_KEEPALIVE_SECONDS = 25.0
 STREAM_KEEPALIVE_PING = "ping"
 STREAM_KEEPALIVE_ACK = "pong"
+# Stream ticket renewal: the ticket expires after an hour. It is renewed when fewer than
+# LEAD seconds remain; stream-triggered refreshes are spaced by a cooldown ladder that is
+# reset only when the handshake succeeds.
+STREAM_TICKET_REFRESH_LEAD_SECONDS = 30.0
+STREAM_SESSION_FRESH_SECONDS = 30.0
+STREAM_REFRESH_COOLDOWN_SECONDS = (300.0, 900.0, 3600.0)
 
 #: Hosts allowed for relay-supplied media URLs: the configured relay host plus
 #: Bunny Space and Cloudflare R2/Workers domains. Anything else is refused.
@@ -684,6 +725,8 @@ class BunnySpaceAdapter(BasePlatformAdapter):
             )
             logger.warning("BUNNY_SPACE: %s", self.session_reason)
             return
+        # Stamp so the stream does not repeat the read right afterwards.
+        self._last_session_loaded_at = time.time()
         bot = data.get("bot")
         if isinstance(bot, dict):
             canonical = (bot.get("slug") or "").strip()
@@ -837,7 +880,8 @@ class BunnySpaceAdapter(BasePlatformAdapter):
                 # la sesion para adoptar el hint vigente. Un fallo no cambia nada:
                 # los fallos de red ya alimentan el retroceso como cualquier ciclo.
                 try:
-                    await self._load_session()
+                    async with self._session_lock_get():
+                        await self._load_session()
                 except Exception as e:
                     logger.warning("BUNNY_SPACE: session refresh failed: %s", e)
             try:
@@ -864,10 +908,51 @@ class BunnySpaceAdapter(BasePlatformAdapter):
             except asyncio.TimeoutError:
                 pass
 
+    def _session_lock_get(self) -> asyncio.Lock:
+        """Lazily created lock that serializes `/session` reads (poll and stream)."""
+        lock = getattr(self, "_session_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_lock = lock
+        return lock
+
+    async def _renew_stream_ticket(self, token: str, *, after_401: bool) -> None:
+        """Renew the stream ticket by reading the session, under the lane's guards:
+        after a 401 the token the session just handed back is not requested again
+        unless it has already expired; everything else is bounded by the 5 -> 15 -> 60
+        min cooldown ladder, reset only on a successful connect. A token that comes
+        back unchanged from a failed read is retried once the cooldown lapses (there is
+        no per-token guard: that would leave the stream deaf if DNS returns late).
+        A failed read does not propagate."""
+        now = time.time()
+        if (
+            after_401
+            and token == getattr(self, "_stream_ticket_fresh", None)
+            and not _stream_ticket_expiring(token, now)
+        ):
+            return
+        if now < getattr(self, "_stream_refresh_cooldown_until", 0.0):
+            return
+        async with self._session_lock_get():
+            now = time.time()
+            if now - getattr(self, "_last_session_loaded_at", 0.0) < STREAM_SESSION_FRESH_SECONDS:
+                # Recent read (poll): do not duplicate `GET /session`.
+                self._stream_ticket_fresh = getattr(self, "stream_token", "")
+                return
+            level = getattr(self, "_stream_refresh_level", 0)
+            cooldown = STREAM_REFRESH_COOLDOWN_SECONDS[min(level, len(STREAM_REFRESH_COOLDOWN_SECONDS) - 1)]
+            self._stream_refresh_cooldown_until = now + cooldown
+            self._stream_refresh_level = level + 1
+            try:
+                await self._load_session()
+            except Exception as e:
+                logger.info("BUNNY_SPACE: stream ticket renewal failed (%s)", type(e).__name__)
+            self._stream_ticket_fresh = getattr(self, "stream_token", "")
+
     async def _stream_loop(self) -> None:
-        """Canal de avisos del relé (carril `bot-stream`): un WebSocket al worker
-        de stream; cada mensaje despierta el ciclo de poll al instante. Si el
-        stream no está disponible, el latido normal hace el trabajo igual."""
+        """Relay wake channel (`bot-stream` lane): one WebSocket to the stream worker;
+        every message wakes the poll cycle immediately. When the stream is not
+        available, the regular heartbeat does the same job."""
         try:
             import websockets
         except Exception:
@@ -875,6 +960,12 @@ class BunnySpaceAdapter(BasePlatformAdapter):
             return
         retry_seconds = 5.0
         while self.is_connected:
+            # Ticket already expired BEFORE connecting: read `exp` locally. After an HTTP
+            # error other than 401 (relay down, rate limited) the session is not read here.
+            if getattr(self, "_stream_last_http_status", None) in (None, 401) and _stream_ticket_expiring(
+                getattr(self, "stream_token", ""), time.time()
+            ):
+                await self._renew_stream_ticket(getattr(self, "stream_token", ""), after_401=False)
             url = getattr(self, "stream_url", "")
             token = getattr(self, "stream_token", "")
             if not url or not token:
@@ -888,6 +979,10 @@ class BunnySpaceAdapter(BasePlatformAdapter):
                 async with websockets.connect(full, open_timeout=10, ping_interval=None) as ws:
                     logger.info("BUNNY_SPACE: stream connected; wake events trigger an immediate poll")
                     retry_seconds = 5.0
+                    # Only a successful handshake resets the renewal ladder.
+                    self._stream_refresh_level = 0
+                    self._stream_refresh_cooldown_until = 0.0
+                    self._stream_last_http_status = None
                     keepalive = asyncio.create_task(self._stream_keepalive(ws))
                     try:
                         async for message in ws:
@@ -902,11 +997,17 @@ class BunnySpaceAdapter(BasePlatformAdapter):
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                status = _ws_http_status(e)
+                self._stream_last_http_status = status
+                label = type(e).__name__ if status is None else f"{type(e).__name__} {status}"
                 logger.info(
                     "BUNNY_SPACE: stream disconnected (%s); retrying in %ss",
-                    type(e).__name__,
+                    label,
                     int(retry_seconds),
                 )
+                if status == 401:
+                    # Ticket rejected: renew once (see _renew_stream_ticket).
+                    await self._renew_stream_ticket(token, after_401=True)
             if not self.is_connected:
                 return
             await asyncio.sleep(retry_seconds)
