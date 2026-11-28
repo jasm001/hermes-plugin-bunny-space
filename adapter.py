@@ -918,12 +918,12 @@ class BunnySpaceAdapter(BasePlatformAdapter):
 
     async def _renew_stream_ticket(self, token: str, *, after_401: bool) -> None:
         """Renueva el ticket del stream leyendo la sesion, con las guardas del carril
-        fix/stream-ticket-renewal: una vez por token; tras un 401 no se vuelve a pedir
-        con el ticket que la propia sesion acaba de entregar (salvo que ya haya
-        vencido); escalera de cooldown 5 -> 15 -> 60 min, que solo se resetea al
-        conectar. Un fallo de la lectura no propaga: el bucle sigue con backoff."""
-        if token == getattr(self, "_stream_ticket_tried", None):
-            return
+        fix/stream-ticket-renewal: tras un 401 no se vuelve a pedir con el ticket que
+        la propia sesion acaba de entregar (salvo que ya haya vencido); el resto lo
+        acota la escalera de cooldown 5 -> 15 -> 60 min, que solo se resetea al
+        conectar. Un token que sigue igual tras una lectura fallida se reintenta
+        cuando vence el cooldown (no hay guarda por token: dejaria el stream sordo
+        si el DNS vuelve tarde). Un fallo de la lectura no propaga."""
         now = time.time()
         if (
             after_401
@@ -935,7 +935,6 @@ class BunnySpaceAdapter(BasePlatformAdapter):
             return
         async with self._session_lock_get():
             now = time.time()
-            self._stream_ticket_tried = token
             if now - getattr(self, "_last_session_loaded_at", 0.0) < STREAM_SESSION_FRESH_SECONDS:
                 # Lectura reciente (poll): no se duplica `GET /session`.
                 self._stream_ticket_fresh = getattr(self, "stream_token", "")

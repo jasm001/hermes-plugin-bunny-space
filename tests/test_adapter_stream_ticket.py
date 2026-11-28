@@ -79,6 +79,8 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         self.stop_after = 1
         self.on_load = None  # callable(adapter, k) ejecutado en cada lectura
         self.stop_clock = None
+        self.sleep_advance = None  # si se fija, cada sleep avanza este valor (reloj)
+        self.outcome_fn = None  # callable(adapter, index) -> resultado de la conexion
 
         patches = [
             mock.patch.object(adapter_module.time, "time", lambda: self.clock),
@@ -91,13 +93,16 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
 
     async def _fake_sleep(self, seconds, *args, **kwargs):
         self.sleeps.append(float(seconds))
-        self.clock += float(seconds)
+        self.clock += float(seconds if self.sleep_advance is None else self.sleep_advance)
         await _REAL_SLEEP(0)
 
     def _fake_connect(self, url, **kwargs):
         index = len(self.connect_urls)
         self.connect_urls.append(url)
-        outcome = self.outcomes[min(index, len(self.outcomes) - 1)] if self.outcomes else "ok"
+        if self.outcome_fn is not None:
+            outcome = self.outcome_fn(self.adapter, index)
+        else:
+            outcome = self.outcomes[min(index, len(self.outcomes) - 1)] if self.outcomes else "ok"
         if index + 1 >= self.stop_after or (
             self.stop_clock is not None and self.clock - self.start >= self.stop_clock
         ):
@@ -129,14 +134,17 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
     def valid(self):
         return make_token(int(self.clock) + 3600)
 
-    # (a) token vencido, connect -> 401, la sesion falla: como mucho una lectura.
+    # (a) token vencido, connect -> 401, la sesion falla. Vara: como mucho una lectura
+    # por ventana de cooldown (300 s). Con las vueltas de esta prueba (sleep 5..60 s)
+    # el reloj simulado avanza menos de 300 s, asi que hay exactamente una lectura.
     async def test_a_relay_caido_con_token_vencido_no_martillea_session(self):
         for mode in ("keep", "raise"):
             with self.subTest(mode=mode):
                 self._reset()
                 token = self.expired()
                 self.outcomes = [401]
-                self.stop_after = 12
+                self.stop_after = 10_000
+                self.stop_clock = 250  # la ultima vuelta antes de 300 s; ver el comentario
 
                 def failing_load(adapter, k, mode=mode):
                     if mode == "raise":
@@ -147,7 +155,47 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
                 self.build(token)
                 await self.run_loop()
                 self.assertEqual(len(self.load_calls), 1)
-                self.assertGreaterEqual(len(self.connect_urls), 10)
+                self.assertGreaterEqual(len(self.connect_urls), 6)
+
+    # Replica del 31-oct: el DNS sigue caido en la primera lectura de sesion (el token
+    # no cambia), la segunda ya entrega un ticket vigente. El stream DEBE volver a
+    # leer tras la ventana de cooldown: nada de guardas que lo dejen sordo.
+    async def test_j_replica_31_oct_segunda_lectura_recupera_el_stream(self):
+        old = self.expired()
+        issued = {}
+
+        def load(adapter, k):
+            if k == 2:
+                issued["new"] = make_token(int(self.clock) + 3600, "bot-2")
+                adapter.stream_token = issued["new"]
+
+        self.on_load = load
+        self.outcome_fn = lambda adapter, index: "ok" if adapter.stream_token != old else 401
+        self.stop_after = 40
+        self.build(old)
+        await self.run_loop()
+        self.assertEqual(len(self.load_calls), 2)
+        self.assertGreaterEqual(self.load_calls[1] - self.load_calls[0], 300)
+        self.assertIn(old, self.connect_urls[0])
+        self.assertIn(issued["new"], self.connect_urls[-1])
+
+    # Replica del 26-oct: la sesion falla 23 h simuladas (una vuelta = 60 s). El techo
+    # de lecturas es 2 + horas (escalera 5 -> 15 -> 60 min) y la escalera se aplica de
+    # verdad: separaciones >= 300, >= 900 y >= 3600 s.
+    async def test_k_techo_23h_con_sesion_caida(self):
+        self._reset()
+        self.sleep_advance = 60.0
+        self.outcomes = [401]
+        self.stop_after = 10**9
+        self.stop_clock = 23 * 3600
+        self.build(self.expired())
+        await self.run_loop()
+        self.assertLessEqual(len(self.load_calls), 2 + 23)
+        self.assertGreaterEqual(len(self.load_calls), 4)
+        gaps = [b - a for a, b in zip(self.load_calls, self.load_calls[1:])]
+        self.assertTrue(all(g >= 300 for g in gaps), gaps)
+        self.assertGreaterEqual(gaps[1], 900)
+        self.assertGreaterEqual(gaps[2], 3600)
 
     # (b) token vencido, connect -> 401, la sesion entrega uno nuevo: se usa.
     async def test_b_401_con_token_vencido_usa_el_token_nuevo(self):
@@ -254,6 +302,8 @@ class StreamTicketLoopTests(unittest.IsolatedAsyncioTestCase):
         self.connect_urls = []
         self.sleeps = []
         self.stop_clock = None
+        self.sleep_advance = None
+        self.outcome_fn = None
         self.clock = self.start
 
 
